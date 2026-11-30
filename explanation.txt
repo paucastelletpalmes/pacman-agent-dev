@@ -1,0 +1,18 @@
+1- Graph Pruning / BFS (_compute_dead_ends): Precomputes map traps 
+once at the start of the game.
+
+2- Risk-Aware A* Search (a_star_search): Plans paths around the map 
+using custom step-cost functions (avoiding ghosts on offense, 
+staying on the home side on defense).
+
+3- Depth-Limited Minimax with Alpha-Beta Pruning (alpha_beta_search): 
+Switches to local 1v1 adversarial lookahead when an opponent 
+is within close range (<= 4 steps on offense, <= 5 steps on defense).
+
+4- Bayesian Belief Tracking + Logical Deduction (_update_beliefs): 
+Tracks unseen opponents across the whole map using noisy
+distance readings and vanished food dots.
+
+
+
+
