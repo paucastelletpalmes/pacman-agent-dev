@@ -189,11 +189,67 @@ class SmartCaptureAgent(CaptureAgent):
 
         return None
 
+    def predict_ghost_next_probs(self, game_state, ghost_index, my_pos):
+        """
+        Predicts the probability of each adjacent tile being the ghost's next position
+        using its last direction and whether a move brings it closer to us.
+        """
+        opp_state = game_state.get_agent_state(ghost_index)
+        gpos = nearest_point(opp_state.get_position())
+        gx = int(round(gpos[0]))
+        gy = int(round(gpos[1]))
 
-# attacker agent
-class OffensiveAgent(SmartCaptureAgent):
+        curr_dir = None
+        if opp_state.configuration is not None:
+            curr_dir = opp_state.configuration.direction
 
-    def choose_action(self, game_state):  # picks best attacking move each turn
+        dir_vectors = {
+            Directions.NORTH: (0, 1),
+            Directions.SOUTH: (0, -1),
+            Directions.EAST: (1, 0),
+            Directions.WEST: (-1, 0),
+        }
+
+        rev_dir = None
+        if curr_dir in Directions.REVERSE:
+            rev_dir = Directions.REVERSE[curr_dir]
+
+        curr_dist_to_me = manhattan_distance((gx, gy), my_pos)
+        weights = {}
+        total_weight = 0.0
+
+        for direction_name, (dx, dy) in dir_vectors.items():
+            nx = gx + dx
+            ny = gy + dy
+            if self.walls[nx][ny]:
+                continue
+
+            nxt = (nx, ny)
+            w = 1.0  # base weight for any legal neighbor
+
+            # ghosts usually keep moving forward instead of reversing
+            if direction_name == curr_dir:
+                w = w + 2.0
+            elif direction_name == rev_dir:
+                w = w - 0.5
+
+            # active ghosts are likely to step closer to our pacman
+            if manhattan_distance(nxt, my_pos) < curr_dist_to_me:
+                w = w + 3.0
+
+            if w < 0.1:
+                w = 0.1
+
+            weights[nxt] = w
+            total_weight = total_weight + w
+
+        probs = {}
+        if total_weight > 0:
+            for tile, w in weights.items():
+                probs[tile] = w / total_weight
+        return probs
+
+    def _choose_offensive_action(self, game_state):  # shared offensive A* logic
         my_state = game_state.get_agent_state(self.index)
         my_pos = nearest_point(my_state.get_position())
         carrying = my_state.num_carrying  # dots we are holding right now
@@ -203,6 +259,7 @@ class OffensiveAgent(SmartCaptureAgent):
         opponents = self.get_opponents(game_state)
 
         ghost_positions = []  # visible non scared enemy ghosts
+        predicted_danger = {}  # predicted probability of a ghost stepping onto each tile
         closest_ghost_dist = float('inf')
 
         for idx in opponents:
@@ -214,13 +271,20 @@ class OffensiveAgent(SmartCaptureAgent):
                 if dist < closest_ghost_dist:
                     closest_ghost_dist = dist
 
+                next_probs = self.predict_ghost_next_probs(game_state, idx, my_pos)
+                for tile, prob in next_probs.items():
+                    if tile in predicted_danger:
+                        predicted_danger[tile] = predicted_danger[tile] + prob
+                    else:
+                        predicted_danger[tile] = prob
+
         time_left = game_state.data.timeleft // 4  # rough number of moves left in game
         dist_to_home = self.closest_distance(my_pos, self.home_border)
 
         should_return = False  # decide when to bank our carried dots at home
         if len(food_list) <= 2:  # almost all food eaten so go home to win
             should_return = True
-        elif carrying >= 5:  # holding five dots so cash them in
+        elif carrying >= 6:  # holding six dots so cash them in
             should_return = True
         elif carrying >= 1 and time_left <= dist_to_home + 8:  # clock running out so rush home
             should_return = True
@@ -241,6 +305,8 @@ class OffensiveAgent(SmartCaptureAgent):
                     cost = cost + 50.0
                 elif d <= 4:
                     cost = cost + 12.0
+            if pos in predicted_danger:
+                cost = cost + predicted_danger[pos] * 120.0  # avoid tiles where ghost will probably move next
             if threatened and pos in self.dead_ends and not self.is_on_home_side(pos):
                 cost = cost + 40.0  # avoid getting cornered in a dead end
             return cost
@@ -248,7 +314,7 @@ class OffensiveAgent(SmartCaptureAgent):
         action = None
         if should_return:
             action = self.a_star_search(my_pos, self.home_border, cost_fn=offensive_cost)
-        elif threatened and capsules:  # grab a power capsule if chased by a ghost
+        elif capsules and (threatened or self.closest_distance(my_pos, capsules) <= 3):
             action = self.a_star_search(my_pos, capsules, cost_fn=offensive_cost)
         elif food_list:
             safe_food = []  # skip food inside dead ends if a ghost is nearby
@@ -292,12 +358,38 @@ class OffensiveAgent(SmartCaptureAgent):
         return random.choice(legal)
 
 
+# attacker agent
+class OffensiveAgent(SmartCaptureAgent):
+
+    def choose_action(self, game_state):  # picks best attacking move each turn
+        my_state = game_state.get_agent_state(self.index)
+        my_pos = nearest_point(my_state.get_position())
+
+        # opportunistic defense: if on our side and not scared, eat nearby invader
+        if self.is_on_home_side(my_pos) and my_state.scared_timer == 0:
+            for idx in self.get_opponents(game_state):
+                opp = game_state.get_agent_state(idx)
+                if opp.is_pacman and opp.get_position() is not None:
+                    inv_pos = nearest_point(opp.get_position())
+                    if self.get_maze_distance(my_pos, inv_pos) <= 4:
+                        action = self.a_star_search(
+                            my_pos,
+                            [inv_pos],
+                            cost_fn=lambda p: 1.0 if self.is_on_home_side(p) else 1e9,
+                        )
+                        if action is not None and action != Directions.STOP:
+                            return action
+
+        return self._choose_offensive_action(game_state)
+
+
 # defender agent
 class DefensiveAgent(SmartCaptureAgent):
 
     def __init__(self, index, time_for_computing=0.1):
         super().__init__(index, time_for_computing)
         self.last_eaten_food = None  # remembers where an unseen invader last ate our food
+        self.patrol_target = None  # current border patrol point when idle
 
     def _update_last_eaten_food(self, game_state):  # checks if any defended dot vanished since last turn
         prev_obs = self.get_previous_observation()
@@ -319,9 +411,12 @@ class DefensiveAgent(SmartCaptureAgent):
         closest_inv_pos = None  # closest visible invader on our side
         closest_inv_dist = float('inf')
         any_invader_present = False
+        enemies_scared = True
 
         for idx in opponents:
             opp = game_state.get_agent_state(idx)
+            if opp.scared_timer <= 10:
+                enemies_scared = False
             if opp.is_pacman:
                 any_invader_present = True
                 if opp.get_position() is not None:
@@ -333,6 +428,11 @@ class DefensiveAgent(SmartCaptureAgent):
 
         if not any_invader_present or my_pos == self.last_eaten_food:  # clear old food alert once safe or checked
             self.last_eaten_food = None
+
+        # opportunistic offense: if no invaders and (enemies scared or losing late game), help attack
+        time_left = game_state.data.timeleft // 4
+        if not any_invader_present and (enemies_scared or (self.get_score(game_state) < 0 and time_left < 80)):
+            return self._choose_offensive_action(game_state)
 
         # if scared keep a safe two step distance from visible invader
         if my_state.scared_timer > 0 and closest_inv_pos is not None:
@@ -367,19 +467,33 @@ class DefensiveAgent(SmartCaptureAgent):
             if action is not None:
                 return action
 
-        # otherwise patrol the border tile closest to our remaining food
+        # otherwise patrol between border tiles closest to our remaining food
         defended_food = self.get_food_you_are_defending(game_state).as_list()
         if defended_food and self.home_border:
-            best_border = self.home_border[0]
-            best_dist = float('inf')
-            for b in self.home_border:
-                d = self.closest_distance(b, defended_food)
-                if d < best_dist:
-                    best_dist = d
-                    best_border = b
+            if self.patrol_target is None or my_pos == self.patrol_target:
+                border_with_dist = []
+                for b in self.home_border:
+                    d = self.closest_distance(b, defended_food)
+                    border_with_dist.append((d, b))
+                border_with_dist.sort()
 
-            if my_pos != best_border:
-                action = self.a_star_search(my_pos, [best_border], cost_fn=home_only_cost)
+                top_choices = []
+                limit = min(3, len(border_with_dist))
+                for i in range(limit):
+                    top_choices.append(border_with_dist[i][1])
+
+                other_choices = []
+                for b in top_choices:
+                    if b != self.patrol_target:
+                        other_choices.append(b)
+
+                if other_choices:
+                    self.patrol_target = random.choice(other_choices)
+                else:
+                    self.patrol_target = random.choice(top_choices)
+
+            if my_pos != self.patrol_target:
+                action = self.a_star_search(my_pos, [self.patrol_target], cost_fn=home_only_cost)
                 if action is not None:
                     return action
 
