@@ -195,33 +195,33 @@ class SmartCaptureAgent(CaptureAgent):
         using its last direction and whether a move brings it closer to us.
         """
         opp_state = game_state.get_agent_state(ghost_index)
-        gpos = nearest_point(opp_state.get_position())
+        gpos = nearest_point(opp_state.get_position())  # snap ghost position to grid
         gx = int(round(gpos[0]))
         gy = int(round(gpos[1]))
 
-        curr_dir = None
+        curr_dir = None  # last movement direction of the ghost
         if opp_state.configuration is not None:
             curr_dir = opp_state.configuration.direction
 
-        dir_vectors = {
+        dir_vectors = {  # step offsets for each cardinal direction
             Directions.NORTH: (0, 1),
             Directions.SOUTH: (0, -1),
             Directions.EAST: (1, 0),
             Directions.WEST: (-1, 0),
         }
 
-        rev_dir = None
+        rev_dir = None  # opposite direction (turning back)
         if curr_dir in Directions.REVERSE:
             rev_dir = Directions.REVERSE[curr_dir]
 
-        curr_dist_to_me = manhattan_distance((gx, gy), my_pos)
-        weights = {}
+        curr_dist_to_me = manhattan_distance((gx, gy), my_pos)  # current distance from ghost to us
+        weights = {}  # unnormalized score for each open neighbor tile
         total_weight = 0.0
 
         for direction_name, (dx, dy) in dir_vectors.items():
             nx = gx + dx
             ny = gy + dy
-            if self.walls[nx][ny]:
+            if self.walls[nx][ny]:  # ignore walls
                 continue
 
             nxt = (nx, ny)
@@ -237,13 +237,13 @@ class SmartCaptureAgent(CaptureAgent):
             if manhattan_distance(nxt, my_pos) < curr_dist_to_me:
                 w = w + 3.0
 
-            if w < 0.1:
+            if w < 0.1:  # keep a small positive floor so no legal move is zeroed out
                 w = 0.1
 
             weights[nxt] = w
             total_weight = total_weight + w
 
-        probs = {}
+        probs = {}  # normalize weights so all probabilities sum to 1
         if total_weight > 0:
             for tile, w in weights.items():
                 probs[tile] = w / total_weight
@@ -271,6 +271,7 @@ class SmartCaptureAgent(CaptureAgent):
                 if dist < closest_ghost_dist:
                     closest_ghost_dist = dist
 
+                # add predicted next-step probabilities of this ghost to our danger map
                 next_probs = self.predict_ghost_next_probs(game_state, idx, my_pos)
                 for tile, prob in next_probs.items():
                     if tile in predicted_danger:
@@ -371,11 +372,11 @@ class OffensiveAgent(SmartCaptureAgent):
                 opp = game_state.get_agent_state(idx)
                 if opp.is_pacman and opp.get_position() is not None:
                     inv_pos = nearest_point(opp.get_position())
-                    if self.get_maze_distance(my_pos, inv_pos) <= 4:
+                    if self.get_maze_distance(my_pos, inv_pos) <= 4:  # chase only if within 4 steps
                         action = self.a_star_search(
                             my_pos,
                             [inv_pos],
-                            cost_fn=lambda p: 1.0 if self.is_on_home_side(p) else 1e9,
+                            cost_fn=lambda p: 1.0 if self.is_on_home_side(p) else 1e9,  # stay on our side
                         )
                         if action is not None and action != Directions.STOP:
                             return action
@@ -470,19 +471,19 @@ class DefensiveAgent(SmartCaptureAgent):
         # otherwise patrol between border tiles closest to our remaining food
         defended_food = self.get_food_you_are_defending(game_state).as_list()
         if defended_food and self.home_border:
-            if self.patrol_target is None or my_pos == self.patrol_target:
-                border_with_dist = []
+            if self.patrol_target is None or my_pos == self.patrol_target:  # pick a new patrol point when reached
+                border_with_dist = []  # pair each border tile with its distance to nearest food
                 for b in self.home_border:
                     d = self.closest_distance(b, defended_food)
                     border_with_dist.append((d, b))
-                border_with_dist.sort()
+                border_with_dist.sort()  # sort from closest to farthest
 
-                top_choices = []
+                top_choices = []  # keep the 3 border tiles closest to our food
                 limit = min(3, len(border_with_dist))
                 for i in range(limit):
                     top_choices.append(border_with_dist[i][1])
 
-                other_choices = []
+                other_choices = []  # avoid picking the exact same patrol point twice in a row
                 for b in top_choices:
                     if b != self.patrol_target:
                         other_choices.append(b)
@@ -492,7 +493,7 @@ class DefensiveAgent(SmartCaptureAgent):
                 else:
                     self.patrol_target = random.choice(top_choices)
 
-            if my_pos != self.patrol_target:
+            if my_pos != self.patrol_target:  # walk toward the selected patrol border tile
                 action = self.a_star_search(my_pos, [self.patrol_target], cost_fn=home_only_cost)
                 if action is not None:
                     return action
