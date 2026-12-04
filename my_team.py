@@ -34,6 +34,7 @@ class SmartCaptureAgent(CaptureAgent):
         self.mid_x = 0  # x coordinate dividing red and blue sides
         self.home_border = []  # safe tiles along our side of the middle line
         self.dead_ends = set()  # tiles inside one way trap corridors
+        self.recent_positions = []  # last few positions to detect oscillation
 
     def register_initial_state(self, game_state):  # runs once before the game starts
         super().register_initial_state(game_state)
@@ -243,16 +244,45 @@ class SmartCaptureAgent(CaptureAgent):
             weights[nxt] = w
             total_weight = total_weight + w
 
-        probs = {}  # normalize weights so all probabilities sum to 1
+        probs = {}  # normalize step 1 weights so all probabilities sum to 1
         if total_weight > 0:
             for tile, w in weights.items():
                 probs[tile] = w / total_weight
-        return probs
+
+        # 2-step Markov transition: propagate half of step 1 risk to open neighbors
+        probs_2step = {}
+        # We add 0.5 of p1 to each open neighbor of tile to simulate the ghost's 2-step transition probabilities
+        for tile, p1 in probs.items():
+            probs_2step[tile] = p1
+            open_nbrs = []
+            # We add 0.5 of p1 to each open neighbor of tile to simulate the ghost's 2-step transition probabilities
+            for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+                nx = tile[0] + dx
+                ny = tile[1] + dy
+                # if the neighbor is not a wall, it is a potential next position for the ghost and it is normalized
+                if not self.walls[nx][ny]:
+                    open_nbrs.append((nx, ny))
+
+            if open_nbrs:
+                spread = 0.5 * p1 / len(open_nbrs)
+                for nbr in open_nbrs:
+                    if nbr in probs_2step:
+                        probs_2step[nbr] = probs_2step[nbr] + spread
+                    else:
+                        probs_2step[nbr] = spread
+
+        return probs_2step
 
     def _choose_offensive_action(self, game_state):  # shared offensive A* logic
         my_state = game_state.get_agent_state(self.index)
         my_pos = nearest_point(my_state.get_position())
         carrying = my_state.num_carrying  # dots we are holding right now
+
+        # track recent positions to detect back-and-forth oscillation
+        self.recent_positions.append(my_pos)
+        if len(self.recent_positions) > 6:
+            self.recent_positions.pop(0)
+        oscillating = len(self.recent_positions) >= 4 and len(set(self.recent_positions)) <= 2
 
         food_list = self.get_food(game_state).as_list()
         capsules = self.get_capsules(game_state)
@@ -261,9 +291,13 @@ class SmartCaptureAgent(CaptureAgent):
         ghost_positions = []  # visible non scared enemy ghosts
         predicted_danger = {}  # predicted probability of a ghost stepping onto each tile
         closest_ghost_dist = float('inf')
+        all_enemies_scared = True  # true if every enemy has plenty of scared time left
 
         for idx in opponents:
             opp = game_state.get_agent_state(idx)
+            # if any ghost is not scared, all_enemies_scared becomes False
+            if opp.scared_timer <= 8:
+                all_enemies_scared = False
             if not opp.is_pacman and opp.get_position() is not None and opp.scared_timer <= 1:
                 gpos = nearest_point(opp.get_position())
                 dist = self.get_maze_distance(my_pos, gpos)
@@ -271,7 +305,7 @@ class SmartCaptureAgent(CaptureAgent):
                 if dist < closest_ghost_dist:
                     closest_ghost_dist = dist
 
-                # add predicted next-step probabilities of this ghost to our danger map
+                # add predicted 1-step and 2-step probabilities of this ghost to our danger map
                 next_probs = self.predict_ghost_next_probs(game_state, idx, my_pos)
                 for tile, prob in next_probs.items():
                     if tile in predicted_danger:
@@ -282,10 +316,16 @@ class SmartCaptureAgent(CaptureAgent):
         time_left = game_state.data.timeleft // 4  # rough number of moves left in game
         dist_to_home = self.closest_distance(my_pos, self.home_border)
 
+        # carry more dots per trip while enemy ghosts are scared
+        if all_enemies_scared:
+            carry_limit = 10
+        else:
+            carry_limit = 6
+
         should_return = False  # decide when to bank our carried dots at home
         if len(food_list) <= 2:  # almost all food eaten so go home to win
             should_return = True
-        elif carrying >= 6:  # holding six dots so cash them in
+        elif carrying >= carry_limit:  # holding enough dots so cash them in
             should_return = True
         elif carrying >= 1 and time_left <= dist_to_home + 8:  # clock running out so rush home
             should_return = True
@@ -310,11 +350,22 @@ class SmartCaptureAgent(CaptureAgent):
                 cost = cost + predicted_danger[pos] * 120.0  # avoid tiles where ghost will probably move next
             if threatened and pos in self.dead_ends and not self.is_on_home_side(pos):
                 cost = cost + 40.0  # avoid getting cornered in a dead end
+            if oscillating and pos in self.recent_positions:
+                cost = cost + 15.0  # discourage repeating the same 2 tiles
             return cost
 
         action = None
         if should_return:
-            action = self.a_star_search(my_pos, self.home_border, cost_fn=offensive_cost)
+            # filter out border tiles guarded within 2 steps by an active ghost
+            border_targets = self.home_border
+            if ghost_positions:
+                safe_borders = []
+                for b in self.home_border:
+                    if self.closest_distance(b, ghost_positions) > 2:
+                        safe_borders.append(b)
+                if safe_borders:
+                    border_targets = safe_borders
+            action = self.a_star_search(my_pos, border_targets, cost_fn=offensive_cost)
         elif capsules and (threatened or self.closest_distance(my_pos, capsules) <= 3):
             action = self.a_star_search(my_pos, capsules, cost_fn=offensive_cost)
         elif food_list:
